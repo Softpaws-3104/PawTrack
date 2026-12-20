@@ -33,8 +33,8 @@ async def verify_api_token(
         )
 
     if not hmac.compare_digest(
-        credentials.credentials,
-        expected_token,
+        credentials.credentials.encode("utf-8"),
+        expected_token.encode("utf-8"),
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
