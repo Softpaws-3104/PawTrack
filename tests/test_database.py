@@ -63,8 +63,7 @@ def test_database_initialization_creates_tables(temporary_database):
         assert "credentials" in tables
         assert "schema_version" in tables
 
-
-def test_database_schema_version_is_one(temporary_database):
+def test_database_schema_version_is_two(temporary_database):
     database.initialize_database()
 
     with database.database_transaction() as connection:
@@ -72,8 +71,7 @@ def test_database_schema_version_is_one(temporary_database):
             "SELECT MAX(version) FROM schema_version"
         ).fetchone()[0]
 
-        assert version == 1
-
+        assert version == 2
 
 def test_reinitialization_preserves_existing_data(temporary_database):
     database.initialize_database()
@@ -190,3 +188,106 @@ def test_database_integrity(temporary_database):
         ).fetchone()[0]
 
         assert result == "ok"
+def create_v1_database(database_path):
+    """Create a realistic schema v1 database for migration tests."""
+
+    with sqlite3.connect(database_path) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE credentials (
+                credential_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                client_type TEXT NOT NULL
+                    CHECK (client_type IN ('desktop', 'extension')),
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes TEXT NOT NULL
+                    CHECK (
+                        json_valid(scopes)
+                        AND json_type(scopes) = 'array'
+                    ),
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                revoked_at TEXT
+            );
+
+            CREATE INDEX idx_credentials_active_client
+            ON credentials (client_type)
+            WHERE revoked_at IS NULL;
+
+            CREATE TABLE schema_version (
+                version INTEGER PRIMARY KEY CHECK (version > 0),
+                applied_at TEXT NOT NULL
+            );
+
+            INSERT INTO schema_version (version, applied_at)
+            VALUES (1, '2026-12-20T00:00:00Z');
+            """
+        )
+
+        insert_credential(connection)
+
+
+def test_fresh_database_has_nullable_expires_at(temporary_database):
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        columns = {
+            row["name"]: row
+            for row in connection.execute(
+                "PRAGMA table_info(credentials)"
+            )
+        }
+
+        assert "expires_at" in columns
+        assert columns["expires_at"]["notnull"] == 0
+
+
+def test_v1_database_migrates_to_v2_and_preserves_data(
+    temporary_database,
+):
+    create_v1_database(temporary_database)
+
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        credential = connection.execute(
+            """
+            SELECT credential_id, name, client_type,
+                   token_hash, scopes, created_at, expires_at
+            FROM credentials
+            WHERE credential_id = ?
+            """,
+            ("test-001",),
+        ).fetchone()
+
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+
+        assert credential["credential_id"] == "test-001"
+        assert credential["name"] == "Test Desktop"
+        assert credential["client_type"] == "desktop"
+        assert credential["token_hash"] == "hash-001"
+        assert credential["scopes"] == '["desktop:events:write"]'
+        assert credential["created_at"] == "2026-12-20T00:00:00Z"
+        assert credential["expires_at"] is None
+        assert version == 2
+
+
+def test_v2_migration_is_idempotent(temporary_database):
+    create_v1_database(temporary_database)
+
+    database.initialize_database()
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        version_count = connection.execute(
+            "SELECT COUNT(*) FROM schema_version"
+        ).fetchone()[0]
+
+        credential_count = connection.execute(
+            "SELECT COUNT(*) FROM credentials"
+        ).fetchone()[0]
+
+        assert version_count == 2
+        assert credential_count == 1

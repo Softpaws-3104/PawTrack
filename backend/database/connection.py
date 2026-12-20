@@ -1,4 +1,3 @@
-
 """SQLite connection and initialization manager for PawTrack."""
 
 import sqlite3
@@ -17,7 +16,7 @@ DATABASE_PATH = (
     else PROJECT_ROOT / settings.database_path
 )
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 
 def get_connection() -> sqlite3.Connection:
@@ -51,7 +50,7 @@ def database_transaction():
 
 
 def initialize_database() -> None:
-    """Initialize the database without overwriting existing records."""
+    """Initialize a new database or safely migrate an existing database."""
 
     with closing(get_connection()) as connection:
         connection.execute("PRAGMA journal_mode = DELETE")
@@ -64,7 +63,35 @@ def initialize_database() -> None:
             )
         }
 
-        if "schema_version" in tables:
+        if "schema_version" not in tables:
+            if tables:
+                raise RuntimeError(
+                    "Existing database tables found without schema version. "
+                    "Manual inspection is required."
+                )
+
+            schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+
+            try:
+                connection.executescript(
+                    "BEGIN IMMEDIATE;\n" + schema_sql
+                )
+
+                connection.execute(
+                    """
+                    INSERT INTO schema_version (version, applied_at)
+                    VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                    """,
+                    (CURRENT_SCHEMA_VERSION,),
+                )
+
+                connection.commit()
+
+            except Exception:
+                connection.rollback()
+                raise
+
+        else:
             version_row = connection.execute(
                 "SELECT MAX(version) AS version FROM schema_version"
             ).fetchone()
@@ -84,36 +111,34 @@ def initialize_database() -> None:
             if version == CURRENT_SCHEMA_VERSION:
                 return
 
-            raise RuntimeError(
-                "Database migration is required before initialization."
-            )
+            if version == 1:
+                try:
+                    connection.execute("BEGIN IMMEDIATE;")
 
-        if tables:
-            raise RuntimeError(
-                "Existing database tables found without schema version. "
-                "Manual inspection is required."
-            )
+                    connection.execute(
+                        "ALTER TABLE credentials ADD COLUMN expires_at TEXT"
+                    )
 
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+                    connection.execute(
+                        """
+                        INSERT INTO schema_version (version, applied_at)
+                        VALUES (
+                            2,
+                            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                        )
+                        """
+                    )
 
-        try:
-            connection.executescript(
-                "BEGIN IMMEDIATE;\n" + schema_sql
-            )
+                    connection.commit()
 
-            connection.execute(
-                """
-                INSERT INTO schema_version (version, applied_at)
-                VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                """,
-                (CURRENT_SCHEMA_VERSION,),
-            )
+                except Exception:
+                    connection.rollback()
+                    raise
 
-            connection.commit()
-
-        except Exception:
-            connection.rollback()
-            raise
+            else:
+                raise RuntimeError(
+                    "Database migration is required before initialization."
+                )
 
     if DATABASE_PATH.exists():
         DATABASE_PATH.chmod(0o600)

@@ -1,4 +1,4 @@
--- PawTrack database schema: version 1
+-- PawTrack database schema: version 2
 
 CREATE TABLE credentials (
     credential_id TEXT PRIMARY KEY,
@@ -17,7 +17,8 @@ CREATE TABLE credentials (
 
     created_at TEXT NOT NULL,
     last_used_at TEXT,
-    revoked_at TEXT
+    revoked_at TEXT,
+    expires_at TEXT
 );
 
 CREATE INDEX idx_credentials_active_client
