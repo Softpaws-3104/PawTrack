@@ -300,3 +300,167 @@ def test_database_failure_returns_503(
         response.json()["detail"]
         == "Authentication service unavailable."
     )
+
+from datetime import datetime, timedelta, timezone
+
+
+def test_authentication_within_five_minutes_skips_last_used_update(
+    temporary_database,
+    tmp_path,
+):
+    assert_isolated(temporary_database, tmp_path)
+
+    credential = store.create_credential(
+        "Throttle Test",
+        "desktop",
+    )
+
+    recent = datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+
+    with database.database_transaction() as connection:
+        connection.execute(
+            """
+            UPDATE credentials
+            SET last_used_at = ?
+            WHERE credential_id = ?
+            """,
+            (recent, credential["credential_id"]),
+        )
+
+    response = client.post(
+        "/api/v1/events",
+        headers=authorization_headers(credential["token"]),
+    )
+
+    assert response.status_code == 200
+
+    with database.database_transaction() as connection:
+        row = connection.execute(
+            """
+            SELECT last_used_at
+            FROM credentials
+            WHERE credential_id = ?
+            """,
+            (credential["credential_id"],),
+        ).fetchone()
+
+    assert row["last_used_at"] == recent
+
+
+def test_authentication_after_five_minutes_updates_last_used(
+    temporary_database,
+    tmp_path,
+):
+    assert_isolated(temporary_database, tmp_path)
+
+    credential = store.create_credential(
+        "Old Activity Test",
+        "desktop",
+    )
+
+    old_timestamp = (
+        datetime.now(timezone.utc) - timedelta(minutes=6)
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    with database.database_transaction() as connection:
+        connection.execute(
+            """
+            UPDATE credentials
+            SET last_used_at = ?
+            WHERE credential_id = ?
+            """,
+            (old_timestamp, credential["credential_id"]),
+        )
+
+    response = client.post(
+        "/api/v1/events",
+        headers=authorization_headers(credential["token"]),
+    )
+
+    assert response.status_code == 200
+
+    with database.database_transaction() as connection:
+        row = connection.execute(
+            """
+            SELECT last_used_at
+            FROM credentials
+            WHERE credential_id = ?
+            """,
+            (credential["credential_id"],),
+        ).fetchone()
+
+    assert row["last_used_at"] != old_timestamp
+
+
+def test_missing_last_used_timestamp_is_updated(
+    temporary_database,
+    tmp_path,
+):
+    assert_isolated(temporary_database, tmp_path)
+
+    credential = store.create_credential(
+        "First Activity Test",
+        "desktop",
+    )
+
+    response = client.post(
+        "/api/v1/events",
+        headers=authorization_headers(credential["token"]),
+    )
+
+    assert response.status_code == 200
+
+    with database.database_transaction() as connection:
+        row = connection.execute(
+            """
+            SELECT last_used_at
+            FROM credentials
+            WHERE credential_id = ?
+            """,
+            (credential["credential_id"],),
+        ).fetchone()
+
+    assert row["last_used_at"] is not None
+def test_invalid_secret_with_insufficient_scope_returns_401(
+    client,
+    credential_factory,
+):
+    token = credential_factory(
+        client_type="extension",
+        scopes=["browser:events:write"],
+    )
+
+    credential_id, _ = token.split("_", 2)[1:]
+
+    invalid_token = f"paw1_{credential_id}_" + ("A" * 43)
+
+    response = client.post(
+        "/events",
+        headers={"Authorization": f"Bearer {invalid_token}"},
+    )
+
+    assert response.status_code == 401
+def test_invalid_secret_with_insufficient_scope_returns_401(
+    temporary_database,
+    tmp_path,
+):
+    assert_isolated(temporary_database, tmp_path)
+
+    credential = store.create_credential(
+        "API Test Extension Invalid Secret",
+        "extension",
+    )
+
+    token_parts = credential["token"].split("_", 2)
+    credential_id = token_parts[1]
+
+    invalid_token = f"paw1_{credential_id}_{'A' * 43}"
+
+    response = client.post(
+        "/api/v1/events",
+        headers=authorization_headers(invalid_token),
+    )
+
+    assert response.status_code == 401
