@@ -1,3 +1,4 @@
+
 """SQLite connection and initialization manager for PawTrack."""
 
 import os
@@ -17,7 +18,7 @@ DATABASE_PATH = (
     else PROJECT_ROOT / settings.database_path
 )
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 def _secure_database_path() -> None:
@@ -29,11 +30,9 @@ def _secure_database_path() -> None:
         mode=0o700,
     )
 
-    # Restrict existing directories on POSIX systems.
     if os.name == "posix":
         DATABASE_PATH.parent.chmod(0o700)
 
-    # Refuse insecure symlink handling on POSIX systems.
     if os.name == "posix" and not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("Secure database access requires O_NOFOLLOW.")
 
@@ -42,11 +41,7 @@ def _secure_database_path() -> None:
     if os.name == "posix":
         flags |= os.O_NOFOLLOW
 
-    file_descriptor = os.open(
-        DATABASE_PATH,
-        flags,
-        0o600,
-    )
+    file_descriptor = os.open(DATABASE_PATH, flags, 0o600)
 
     try:
         if hasattr(os, "fchmod"):
@@ -93,6 +88,23 @@ def _get_tables(connection: sqlite3.Connection) -> set[str]:
     }
 
 
+def _get_schema_version(connection: sqlite3.Connection) -> int:
+    """Return the latest schema version."""
+
+    version_row = connection.execute(
+        "SELECT MAX(version) AS version FROM schema_version"
+    ).fetchone()
+
+    version = version_row["version"]
+
+    if version is None:
+        raise RuntimeError(
+            "Incomplete database initialization detected."
+        )
+
+    return version
+
+
 def _execute_schema(
     connection: sqlite3.Connection,
     schema_sql: str,
@@ -121,26 +133,16 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
 
     try:
         connection.execute("BEGIN IMMEDIATE")
+        version = _get_schema_version(connection)
 
-        version_row = connection.execute(
-            "SELECT MAX(version) AS version FROM schema_version"
-        ).fetchone()
-
-        version = version_row["version"]
-
-        if version is None:
-            raise RuntimeError(
-                "Incomplete database initialization detected."
-            )
-
-        if version == CURRENT_SCHEMA_VERSION:
+        # Another process may have completed this migration already.
+        if version >= 2:
+            if version > CURRENT_SCHEMA_VERSION:
+                raise RuntimeError(
+                    "Database schema is newer than this application."
+                )
             connection.rollback()
             return
-
-        if version > CURRENT_SCHEMA_VERSION:
-            raise RuntimeError(
-                "Database schema is newer than this application."
-            )
 
         if version != 1:
             raise RuntimeError(
@@ -167,6 +169,131 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
         connection.rollback()
         raise
 
+def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    """Safely migrate schema v2 to v3, preserving credential data."""
+
+    foreign_keys_enabled = connection.execute(
+        "PRAGMA foreign_keys"
+    ).fetchone()[0]
+
+    if foreign_keys_enabled:
+        connection.execute("PRAGMA foreign_keys = OFF")
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        version = _get_schema_version(connection)
+
+        if version == 3:
+            connection.rollback()
+            return
+
+        if version > CURRENT_SCHEMA_VERSION:
+            raise RuntimeError(
+                "Database schema is newer than this application."
+            )
+
+        if version != 2:
+            raise RuntimeError(
+                "Database migration is required before initialization."
+            )
+
+        connection.execute(
+            """
+            CREATE TABLE credentials_v3 (
+                credential_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+                    CHECK (length(trim(name)) > 0),
+                client_type TEXT NOT NULL
+                    CHECK (
+                        client_type IN (
+                            'desktop',
+                            'extension',
+                            'admin'
+                        )
+                    ),
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes TEXT NOT NULL
+                    CHECK (
+                        json_valid(scopes)
+                        AND json_type(scopes) = 'array'
+                    ),
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                revoked_at TEXT,
+                expires_at TEXT
+            )
+            """
+        )
+
+        connection.execute(
+            """
+            INSERT INTO credentials_v3 (
+                credential_id,
+                name,
+                client_type,
+                token_hash,
+                scopes,
+                created_at,
+                last_used_at,
+                revoked_at,
+                expires_at
+            )
+            SELECT
+                credential_id,
+                name,
+                client_type,
+                token_hash,
+                scopes,
+                created_at,
+                last_used_at,
+                revoked_at,
+                expires_at
+            FROM credentials
+            """
+        )
+
+        connection.execute("DROP TABLE credentials")
+
+        connection.execute(
+            "ALTER TABLE credentials_v3 RENAME TO credentials"
+        )
+
+        connection.execute(
+            """
+            CREATE INDEX idx_credentials_active_client
+            ON credentials (client_type)
+            WHERE revoked_at IS NULL
+            """
+        )
+
+        violations = connection.execute(
+            "PRAGMA foreign_key_check"
+        ).fetchall()
+
+        if violations:
+            raise RuntimeError(
+                f"Foreign-key violations detected: {violations}"
+            )
+
+        connection.execute(
+            """
+            INSERT INTO schema_version (version, applied_at)
+            VALUES (
+                3,
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            )
+            """
+        )
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        if foreign_keys_enabled:
+            connection.execute("PRAGMA foreign_keys = ON")
 
 def initialize_database() -> None:
     """Initialize a new database or safely migrate an existing database."""
@@ -189,17 +316,10 @@ def initialize_database() -> None:
                 try:
                     connection.execute("BEGIN IMMEDIATE")
 
-                    # Another process may have initialized the database
-                    # while this process was waiting for the write lock.
                     tables = _get_tables(connection)
 
                     if "schema_version" in tables:
-                        version_row = connection.execute(
-                            "SELECT MAX(version) AS version "
-                            "FROM schema_version"
-                        ).fetchone()
-
-                        version = version_row["version"]
+                        version = _get_schema_version(connection)
 
                         if version == CURRENT_SCHEMA_VERSION:
                             connection.rollback()
@@ -236,32 +356,25 @@ def initialize_database() -> None:
                     raise
 
             else:
-                version_row = connection.execute(
-                    "SELECT MAX(version) AS version FROM schema_version"
-                ).fetchone()
-
-                version = version_row["version"]
-
-                if version is None:
-                    raise RuntimeError(
-                        "Incomplete database initialization detected."
-                    )
+                version = _get_schema_version(connection)
 
                 if version > CURRENT_SCHEMA_VERSION:
                     raise RuntimeError(
                         "Database schema is newer than this application."
                     )
 
-                if version == CURRENT_SCHEMA_VERSION:
-                    return
+                while version < CURRENT_SCHEMA_VERSION:
+                    if version == 1:
+                        _migrate_v1_to_v2(connection)
+                    elif version == 2:
+                        _migrate_v2_to_v3(connection)
+                    else:
+                        raise RuntimeError(
+                            "Database migration is required before "
+                            "initialization."
+                        )
 
-                if version == 1:
-                    _migrate_v1_to_v2(connection)
-
-                else:
-                    raise RuntimeError(
-                        "Database migration is required before initialization."
-                    )
+                    version = _get_schema_version(connection)
 
     finally:
         if os.name == "posix":
@@ -273,7 +386,6 @@ def initialize_database() -> None:
             except FileNotFoundError:
                 pass
             except OSError:
-                # Do not mask an earlier initialization or migration error.
                 pass
             else:
                 try:

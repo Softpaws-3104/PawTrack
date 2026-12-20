@@ -1,11 +1,11 @@
--- PawTrack database schema: version 2
+-- PawTrack database schema: version 3
 
 CREATE TABLE credentials (
     credential_id TEXT PRIMARY KEY,
     name TEXT NOT NULL CHECK (length(trim(name)) > 0),
 
     client_type TEXT NOT NULL
-        CHECK (client_type IN ('desktop', 'extension')),
+        CHECK (client_type IN ('desktop', 'extension', 'admin')),
 
     token_hash TEXT NOT NULL UNIQUE,
 

@@ -67,7 +67,7 @@ def test_database_initialization_creates_tables(temporary_database):
         assert "credentials" in tables
         assert "schema_version" in tables
 
-def test_database_schema_version_is_two(temporary_database):
+def test_database_schema_version_is_three(temporary_database):
     database.initialize_database()
 
     with database.database_transaction() as connection:
@@ -75,7 +75,7 @@ def test_database_schema_version_is_two(temporary_database):
             "SELECT MAX(version) FROM schema_version"
         ).fetchone()[0]
 
-        assert version == 2
+        assert version == 3
 
 def test_reinitialization_preserves_existing_data(temporary_database):
     database.initialize_database()
@@ -230,6 +230,97 @@ def create_v1_database(database_path):
 
         insert_credential(connection)
 
+def create_v2_database(database_path):
+    """Create a realistic schema v2 database for migration tests."""
+
+    create_v1_database(database_path)
+
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "ALTER TABLE credentials ADD COLUMN expires_at TEXT"
+        )
+
+        connection.execute(
+            """
+            UPDATE credentials
+            SET
+                name = 'Preserved Desktop',
+                last_used_at = '2026-12-19T10:00:00Z',
+                revoked_at = '2026-12-19T11:00:00Z',
+                expires_at = '2027-12-20T00:00:00Z'
+            WHERE credential_id = 'test-001'
+            """
+        )
+
+        connection.execute(
+            """
+            INSERT INTO schema_version (version, applied_at)
+            VALUES (2, '2026-12-20T01:00:00Z')
+            """
+        )
+
+
+
+def test_v2_database_migrates_to_v3_and_preserves_data(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "v2_migration.db"
+
+    monkeypatch.setattr(database, "DATABASE_PATH", database_path)
+    assert database.DATABASE_PATH.is_relative_to(tmp_path)
+
+    create_v2_database(database_path)
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        credential = connection.execute(
+            "SELECT * FROM credentials WHERE credential_id = ?",
+            ("test-001",),
+        ).fetchone()
+
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+
+        assert credential["name"] == "Preserved Desktop"
+        assert credential["client_type"] == "desktop"
+        assert credential["token_hash"] == "hash-001"
+        assert credential["scopes"] == '["desktop:events:write"]'
+        assert credential["last_used_at"] == "2026-12-19T10:00:00Z"
+        assert credential["revoked_at"] == "2026-12-19T11:00:00Z"
+        assert credential["expires_at"] == "2027-12-20T00:00:00Z"
+        assert version == 3
+
+
+def test_admin_client_type_is_accepted(temporary_database):
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO credentials (
+                credential_id, name, client_type,
+                token_hash, scopes, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "test-admin",
+                "PawTrack Admin",
+                "admin",
+                "admin-hash",
+                '["credentials:manage"]',
+                "2026-12-20T00:00:00Z",
+            ),
+        )
+
+        credential = connection.execute(
+            "SELECT client_type FROM credentials WHERE credential_id = ?",
+            ("test-admin",),
+        ).fetchone()
+
+        assert credential["client_type"] == "admin"
 
 def test_fresh_database_has_nullable_expires_at(temporary_database):
     database.initialize_database()
@@ -246,7 +337,7 @@ def test_fresh_database_has_nullable_expires_at(temporary_database):
         assert columns["expires_at"]["notnull"] == 0
 
 
-def test_v1_database_migrates_to_v2_and_preserves_data(
+def test_v1_database_migrates_to_v3_and_preserves_data(
     temporary_database,
 ):
     create_v1_database(temporary_database)
@@ -275,7 +366,7 @@ def test_v1_database_migrates_to_v2_and_preserves_data(
         assert credential["scopes"] == '["desktop:events:write"]'
         assert credential["created_at"] == "2026-12-20T00:00:00Z"
         assert credential["expires_at"] is None
-        assert version == 2
+        assert version == 3
 
 
 def test_v2_migration_is_idempotent(temporary_database):
@@ -293,7 +384,7 @@ def test_v2_migration_is_idempotent(temporary_database):
             "SELECT COUNT(*) FROM credentials"
         ).fetchone()[0]
 
-        assert version_count == 2
+        assert version_count == 3
         assert credential_count == 1
 
 
@@ -333,7 +424,7 @@ def test_existing_database_directory_has_restricted_permissions(
     assert stat.S_IMODE(database_directory.stat().st_mode) == 0o700
 
 
-def test_migration_helper_does_nothing_for_v2_database(
+def test_migration_helper_does_nothing_for_v3_database(
     temporary_database,
 ):
     database.initialize_database()
@@ -345,7 +436,7 @@ def test_migration_helper_does_nothing_for_v2_database(
             "SELECT MAX(version) FROM schema_version"
         ).fetchone()[0]
 
-        assert version == 2
+        assert version == 3
 
 
 def test_failed_migration_rolls_back_duplicate_column(
@@ -378,6 +469,44 @@ def test_failed_migration_rolls_back_duplicate_column(
         assert version == 1
         assert credential_count == 1
 
+
+def test_v2_migration_failure_rolls_back(
+    tmp_path,
+    monkeypatch,
+):
+    database_path = tmp_path / "failed_v2_migration.db"
+
+    monkeypatch.setattr(database, "DATABASE_PATH", database_path)
+    assert database.DATABASE_PATH.is_relative_to(tmp_path)
+
+    create_v2_database(database_path)
+
+    # Simulate migration failure using an existing replacement table.
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "CREATE TABLE credentials_v3 (test_column TEXT)"
+        )
+
+    with pytest.raises(sqlite3.OperationalError):
+        database.initialize_database()
+
+    with sqlite3.connect(database_path) as connection:
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+
+        credential = connection.execute(
+            """
+            SELECT name, expires_at
+            FROM credentials
+            WHERE credential_id = ?
+            """,
+            ("test-001",),
+        ).fetchone()
+
+        assert version == 2
+        assert credential[0] == "Preserved Desktop"
+        assert credential[1] == "2027-12-20T00:00:00Z"
 
 @pytest.mark.skipif(
     not hasattr(os, "O_NOFOLLOW"),
