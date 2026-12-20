@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 
+from datetime import datetime, timezone
 
 TOKEN_VERSION = "paw1"
 CREDENTIAL_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
@@ -110,9 +111,12 @@ def hash_secret(secret: str) -> str:
 
     return hashlib.sha256(decoded_secret).hexdigest()
 
-
-def verify_token(token, credential_record, requested_scope) -> bool:
-    """Verify credential authenticity, revocation and permissions."""
+def verify_token(
+    token,
+    credential_record,
+    requested_scope: str | None = None,
+) -> bool:
+    """Verify credential authenticity and optionally its permissions."""
 
     try:
         credential_id, secret = parse_token(token)
@@ -123,6 +127,7 @@ def verify_token(token, credential_record, requested_scope) -> bool:
         stored_id = credential_record["credential_id"]
         stored_hash = credential_record["token_hash"]
         revoked_at = credential_record["revoked_at"]
+        expires_at = credential_record["expires_at"]
         stored_scopes = credential_record["scopes"]
 
         if stored_id != credential_id:
@@ -131,13 +136,28 @@ def verify_token(token, credential_record, requested_scope) -> bool:
         if revoked_at is not None:
             return False
 
+        if expires_at is not None:
+            if not isinstance(expires_at, str):
+                return False
+
+            expiry_text = (
+                expires_at[:-1] + "+00:00"
+                if expires_at.endswith("Z")
+                else expires_at
+            )
+
+            expiry = datetime.fromisoformat(expiry_text)
+
+            if expiry.tzinfo is None or expiry.utcoffset() is None:
+                return False
+
+            if datetime.now(timezone.utc) >= expiry.astimezone(timezone.utc):
+                return False
+
         if not isinstance(stored_hash, str):
             return False
 
         if not HASH_PATTERN.fullmatch(stored_hash):
-            return False
-
-        if not isinstance(requested_scope, str) or not requested_scope:
             return False
 
         if isinstance(stored_scopes, str):
@@ -156,10 +176,13 @@ def verify_token(token, credential_record, requested_scope) -> bool:
         if not hmac.compare_digest(calculated_hash, stored_hash):
             return False
 
-        if requested_scope not in scopes:
+        if requested_scope is None:
+            return True
+
+        if not isinstance(requested_scope, str) or not requested_scope:
             return False
 
-        return True
+        return requested_scope in scopes
 
     except (
         ValueError,
@@ -167,5 +190,6 @@ def verify_token(token, credential_record, requested_scope) -> bool:
         KeyError,
         AttributeError,
         json.JSONDecodeError,
+        OverflowError,
     ):
         return False

@@ -1,8 +1,9 @@
+
 """PawTrack API routes."""
 
 from fastapi import APIRouter, Depends
 
-from backend.api.security import verify_api_token
+from backend.api.security import require_scope
 
 
 router = APIRouter()
@@ -18,7 +19,10 @@ async def health_check():
     }
 
 
-@router.post("/events", dependencies=[Depends(verify_api_token)])
+@router.post(
+    "/events",
+    dependencies=[Depends(require_scope("desktop:events:write"))],
+)
 async def receive_activity_event():
     """Placeholder for desktop activity events."""
     return {
@@ -29,7 +33,7 @@ async def receive_activity_event():
 
 @router.post(
     "/browser/events",
-    dependencies=[Depends(verify_api_token)],
+    dependencies=[Depends(require_scope("browser:events:write"))],
 )
 async def receive_browser_event():
     """Placeholder for browser activity events."""
@@ -41,7 +45,7 @@ async def receive_browser_event():
 
 @router.get(
     "/settings",
-    dependencies=[Depends(verify_api_token)],
+    dependencies=[Depends(require_scope("settings:read"))],
 )
 async def get_settings():
     """Placeholder for tracking settings."""
@@ -53,7 +57,7 @@ async def get_settings():
 
 @router.post(
     "/tracking/pause",
-    dependencies=[Depends(verify_api_token)],
+    dependencies=[Depends(require_scope("tracking:control"))],
 )
 async def pause_tracking():
     """Placeholder for pausing activity tracking."""
@@ -65,7 +69,7 @@ async def pause_tracking():
 
 @router.post(
     "/tracking/resume",
-    dependencies=[Depends(verify_api_token)],
+    dependencies=[Depends(require_scope("tracking:control"))],
 )
 async def resume_tracking():
     """Placeholder for resuming activity tracking."""

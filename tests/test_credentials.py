@@ -8,7 +8,7 @@ import re
 import pytest
 
 from backend.core import credentials
-
+from datetime import datetime, timedelta, timezone
 
 def test_credentials_module_imports():
     assert callable(credentials.generate_credential_id)
@@ -118,6 +118,7 @@ def make_test_credential(credential_id, secret):
         "token_hash": hashlib.sha256(decoded_secret).hexdigest(),
         "scopes": json.dumps(["desktop:events:write"]),
         "revoked_at": None,
+        "expires_at": None
     }
 
 
@@ -228,3 +229,70 @@ def test_verify_token_rejects_malformed_token():
         record,
         "desktop:events:write",
     ) is False
+def test_verify_token_accepts_future_expiration():
+    credential_id = "0" * 32
+    secret = credentials.generate_secret()
+    token = credentials.build_token(credential_id, secret)
+    record = make_test_credential(credential_id, secret)
+
+    record["expires_at"] = (
+        datetime.now(timezone.utc) + timedelta(days=1)
+    ).isoformat()
+
+    assert credentials.verify_token(
+        token, record, "desktop:events:write"
+    ) is True
+
+
+def test_verify_token_rejects_expired_credential():
+    credential_id = "0" * 32
+    secret = credentials.generate_secret()
+    token = credentials.build_token(credential_id, secret)
+    record = make_test_credential(credential_id, secret)
+
+    record["expires_at"] = (
+        datetime.now(timezone.utc) - timedelta(days=1)
+    ).isoformat()
+
+    assert credentials.verify_token(
+        token, record, "desktop:events:write"
+    ) is False
+
+
+def test_verify_token_rejects_malformed_expiration():
+    credential_id = "0" * 32
+    secret = credentials.generate_secret()
+    token = credentials.build_token(credential_id, secret)
+    record = make_test_credential(credential_id, secret)
+
+    record["expires_at"] = "not-a-valid-timestamp"
+
+    assert credentials.verify_token(
+        token, record, "desktop:events:write"
+    ) is False
+
+
+def test_verify_token_rejects_timezone_naive_expiration():
+    credential_id = "0" * 32
+    secret = credentials.generate_secret()
+    token = credentials.build_token(credential_id, secret)
+    record = make_test_credential(credential_id, secret)
+
+    record["expires_at"] = "2099-01-01T00:00:00"
+
+    assert credentials.verify_token(
+        token, record, "desktop:events:write"
+    ) is False
+
+
+def test_verify_token_accepts_valid_credential_without_scope_check():
+    credential_id = "0" * 32
+    secret = credentials.generate_secret()
+    token = credentials.build_token(credential_id, secret)
+    record = make_test_credential(credential_id, secret)
+
+    assert credentials.verify_token(
+        token,
+        record,
+        None,
+    ) is True

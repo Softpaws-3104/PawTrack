@@ -85,9 +85,7 @@ def test_unauthorized_cors_preflight_is_rejected():
     assert response.json()["detail"] == "Origin not allowed."
 
 
-def test_non_ascii_bearer_token_returns_401(monkeypatch):
-    monkeypatch.setenv("PAWTRACK_API_TOKEN", "expected-token")
-
+def test_non_ascii_bearer_token_returns_401():
     response = client.post(
         "/api/v1/events",
         headers=[
@@ -96,4 +94,4 @@ def test_non_ascii_bearer_token_returns_401(monkeypatch):
     )
 
     assert response.status_code == 401
-    assert response.json()["detail"] == "Invalid API token."
+    assert response.json()["detail"] == "Invalid API credential."
