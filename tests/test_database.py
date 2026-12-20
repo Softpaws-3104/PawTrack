@@ -1,13 +1,15 @@
 """Automated tests for the PawTrack SQLite database."""
 
+import os
 import sqlite3
+import stat
 
 import pytest
 
 from backend.database import connection as database
 
-
 @pytest.fixture
+
 def temporary_database(tmp_path, monkeypatch):
     """Use an isolated temporary database for each test."""
 
@@ -19,8 +21,10 @@ def temporary_database(tmp_path, monkeypatch):
         database_path,
     )
 
-    return database_path
+    # Safety guard: tests must never use the real database.
+    assert database.DATABASE_PATH.is_relative_to(tmp_path)
 
+    return database_path
 
 def insert_credential(connection, credential_id="test-001",
                        token_hash="hash-001"):
@@ -291,3 +295,182 @@ def test_v2_migration_is_idempotent(temporary_database):
 
         assert version_count == 2
         assert credential_count == 1
+
+
+def test_fresh_database_has_restricted_permissions(temporary_database):
+    database.initialize_database()
+
+    assert stat.S_IMODE(temporary_database.stat().st_mode) == 0o600
+
+
+def test_reinitialization_restores_database_permissions(temporary_database):
+    database.initialize_database()
+
+    temporary_database.chmod(0o644)
+
+    database.initialize_database()
+
+    assert stat.S_IMODE(temporary_database.stat().st_mode) == 0o600
+
+
+def test_existing_database_directory_has_restricted_permissions(
+    tmp_path,
+    monkeypatch,
+):
+    database_directory = tmp_path / "data"
+    database_directory.mkdir(mode=0o755)
+
+    database_directory.chmod(0o755)
+
+    database_path = database_directory / "pawtrack_test.db"
+
+    monkeypatch.setattr(database, "DATABASE_PATH", database_path)
+
+    assert database.DATABASE_PATH.is_relative_to(tmp_path)
+
+    database.initialize_database()
+
+    assert stat.S_IMODE(database_directory.stat().st_mode) == 0o700
+
+
+def test_migration_helper_does_nothing_for_v2_database(
+    temporary_database,
+):
+    database.initialize_database()
+
+    with database.database_transaction() as connection:
+        database._migrate_v1_to_v2(connection)
+
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+
+        assert version == 2
+
+
+def test_failed_migration_rolls_back_duplicate_column(
+    temporary_database,
+):
+    create_v1_database(temporary_database)
+
+    # Simulate an inconsistent v1 database where the column
+    # already exists but the recorded schema version is still 1.
+    with sqlite3.connect(temporary_database) as connection:
+        connection.execute(
+            "ALTER TABLE credentials ADD COLUMN expires_at TEXT"
+        )
+
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match="duplicate column name",
+    ):
+        database.initialize_database()
+
+    with sqlite3.connect(temporary_database) as connection:
+        version = connection.execute(
+            "SELECT MAX(version) FROM schema_version"
+        ).fetchone()[0]
+
+        credential_count = connection.execute(
+            "SELECT COUNT(*) FROM credentials"
+        ).fetchone()[0]
+
+        assert version == 1
+        assert credential_count == 1
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "O_NOFOLLOW"),
+    reason="O_NOFOLLOW is not available on this platform",
+)
+def test_database_path_rejects_symlink(tmp_path, monkeypatch):
+    target_path = tmp_path / "target.db"
+    target_path.touch()
+
+    database_path = tmp_path / "pawtrack_test.db"
+    database_path.symlink_to(target_path)
+
+    monkeypatch.setattr(database, "DATABASE_PATH", database_path)
+
+    assert database.DATABASE_PATH.is_relative_to(tmp_path)
+
+    with pytest.raises(OSError):
+        database.get_connection()
+
+
+
+def get_schema_snapshot(database_path):
+    """Capture table columns and indexes for every application table."""
+
+    snapshot = {}
+
+    with sqlite3.connect(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+
+        tables = [
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"
+            )
+        ]
+
+        for table in tables:
+            columns = connection.execute(
+                f'PRAGMA table_info("{table}")'
+            ).fetchall()
+
+            indexes = connection.execute(
+                f'PRAGMA index_list("{table}")'
+            ).fetchall()
+
+            snapshot[table] = {
+                "columns": [
+                    (
+                        row["name"],
+                        row["type"],
+                        row["notnull"],
+                        row["dflt_value"],
+                        row["pk"],
+                    )
+                    for row in columns
+                ],
+                "indexes": sorted(
+                    (
+                        row["name"],
+                        row["unique"],
+                        row["origin"],
+                        row["partial"],
+                    )
+                    for row in indexes
+                ),
+            }
+
+    return snapshot
+
+
+def test_fresh_and_migrated_v2_schemas_are_equivalent(
+    tmp_path,
+    monkeypatch,
+):
+    fresh_path = tmp_path / "fresh.db"
+    migrated_path = tmp_path / "migrated.db"
+
+    # Safety checks: both databases must be inside this test's temp folder.
+    assert fresh_path.is_relative_to(tmp_path)
+    assert migrated_path.is_relative_to(tmp_path)
+
+    # Create a fresh v2 database.
+    monkeypatch.setattr(database, "DATABASE_PATH", fresh_path)
+    database.initialize_database()
+
+    # Create and migrate a v1 database.
+    monkeypatch.setattr(database, "DATABASE_PATH", migrated_path)
+    create_v1_database(migrated_path)
+    database.initialize_database()
+
+    fresh_schema = get_schema_snapshot(fresh_path)
+    migrated_schema = get_schema_snapshot(migrated_path)
+
+    assert fresh_schema == migrated_schema
